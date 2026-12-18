@@ -12,6 +12,7 @@
 #include <linux/dmi.h>
 #include <linux/input.h>
 #include <linux/input/sparse-keymap.h>
+#include <linux/iopoll.h>
 #include <linux/leds.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -48,6 +49,7 @@ union hwmi_arg {
 
 struct quirk_entry {
 	bool battery_reset;
+	bool battery_threshold_poll;
 	bool ec_micmute;
 	bool report_brightness;
 };
@@ -118,8 +120,9 @@ static int __init dmi_matched(const struct dmi_system_id *dmi)
 static struct quirk_entry quirk_unknown = {
 };
 
-static struct quirk_entry quirk_battery_reset = {
+static struct quirk_entry quirk_mach_wx9 = {
 	.battery_reset = true,
+	.battery_threshold_poll = true,
 };
 
 static struct quirk_entry quirk_matebook_x = {
@@ -135,7 +138,7 @@ static const struct dmi_system_id huawei_quirks[] = {
 			DMI_MATCH(DMI_SYS_VENDOR, "HUAWEI"),
 			DMI_MATCH(DMI_PRODUCT_NAME, "MACH-WX9"),
 		},
-		.driver_data = &quirk_battery_reset
+		.driver_data = &quirk_mach_wx9
 	},
 	{
 		.callback = dmi_matched,
@@ -325,6 +328,10 @@ static void huawei_wmi_leds_setup(struct device *dev)
 
 /* Battery protection */
 
+#define BATTERY_THRESH_POLL_INTERVAL_US	20000
+/* MACH-WX9 updates have been observed to take about 1.2 seconds. */
+#define BATTERY_THRESH_POLL_TIMEOUT_US	2000000
+
 static int huawei_wmi_battery_get(int *start, int *end)
 {
 	u8 ret[0x100];
@@ -346,17 +353,53 @@ static int huawei_wmi_battery_get(int *start, int *end)
 	return 0;
 }
 
-static int huawei_wmi_battery_set(int start, int end)
+static bool huawei_wmi_battery_match(int start, int end,
+				     int cur_start, int cur_end)
+{
+	return cur_start == start && cur_end == end;
+}
+
+static int huawei_wmi_battery_write(int start, int end, bool wait_for_readback)
 {
 	union hwmi_arg arg;
-	int err;
-
-	if (start < 0 || end < 0 || start > 100 || end > 100)
-		return -EINVAL;
+	int cur_start = 0, cur_end = 0;
+	int err, ret;
 
 	arg.cmd = BATTERY_THRESH_SET;
 	arg.args[2] = start;
 	arg.args[3] = end;
+
+	err = huawei_wmi_cmd(arg.cmd, NULL, 0);
+	if (err)
+		return err;
+	if (!wait_for_readback)
+		return 0;
+
+	/*
+	 * Wait for the EC to flush the new thresholds so subsequent
+	 * read-modify-write sequences or userspace readbacks do not observe
+	 * stale values.
+	 */
+	err = read_poll_timeout(huawei_wmi_battery_get, ret,
+				ret || huawei_wmi_battery_match(start, end,
+								cur_start, cur_end),
+				BATTERY_THRESH_POLL_INTERVAL_US,
+				BATTERY_THRESH_POLL_TIMEOUT_US,
+				false, &cur_start, &cur_end);
+	/* Propagate WMI read errors; mismatch returns -ETIMEDOUT. */
+	if (ret)
+		return ret;
+
+	return err;
+}
+
+static int huawei_wmi_battery_set(int start, int end)
+{
+	bool wait_for_readback = quirks && quirks->battery_threshold_poll;
+	int err;
+
+	if (start < 0 || end < 0 || start > 100 || end > 100)
+		return -EINVAL;
 
 	/* This is an edge case were some models turn battery protection
 	 * off without changing their thresholds values. We clear the
@@ -364,16 +407,21 @@ static int huawei_wmi_battery_set(int start, int end)
 	 * make sure these values make their way to EC memory.
 	 */
 	if (quirks && quirks->battery_reset && start == 0 && end == 100) {
-		err = huawei_wmi_battery_set(0, 0);
+		err = huawei_wmi_battery_write(0, 0, wait_for_readback);
 		if (err)
 			return err;
 
 		msleep(1000);
+
+		/*
+		 * The EC reports (0, 0) both before and after disabling protection,
+		 * so readback cannot verify this command. Preserve the existing
+		 * command-completion behavior after the settling delay above.
+		 */
+		return huawei_wmi_battery_write(start, end, false);
 	}
 
-	err = huawei_wmi_cmd(arg.cmd, NULL, 0);
-
-	return err;
+	return huawei_wmi_battery_write(start, end, wait_for_readback);
 }
 
 static ssize_t charge_control_start_threshold_show(struct device *dev,
