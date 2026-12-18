@@ -67,6 +67,7 @@ struct huawei_wmi {
 	struct led_classdev cdev;
 	struct device *dev;
 
+	struct mutex battery_lock;
 	struct mutex wmi_lock;
 };
 
@@ -381,6 +382,7 @@ static ssize_t charge_control_start_threshold_show(struct device *dev,
 {
 	int err, start;
 
+	guard(mutex)(&huawei_wmi->battery_lock);
 	err = huawei_wmi_battery_get(&start, NULL);
 	if (err)
 		return err;
@@ -394,6 +396,7 @@ static ssize_t charge_control_end_threshold_show(struct device *dev,
 {
 	int err, end;
 
+	guard(mutex)(&huawei_wmi->battery_lock);
 	err = huawei_wmi_battery_get(NULL, &end);
 	if (err)
 		return err;
@@ -407,6 +410,7 @@ static ssize_t charge_control_thresholds_show(struct device *dev,
 {
 	int err, start, end;
 
+	guard(mutex)(&huawei_wmi->battery_lock);
 	err = huawei_wmi_battery_get(&start, &end);
 	if (err)
 		return err;
@@ -420,14 +424,13 @@ static ssize_t charge_control_start_threshold_store(struct device *dev,
 {
 	int err, start, end;
 
-	err = huawei_wmi_battery_get(NULL, &end);
-	if (err)
-		return err;
-
 	if (sscanf(buf, "%d", &start) != 1)
 		return -EINVAL;
 
-	err = huawei_wmi_battery_set(start, end);
+	guard(mutex)(&huawei_wmi->battery_lock);
+	err = huawei_wmi_battery_get(NULL, &end);
+	if (!err)
+		err = huawei_wmi_battery_set(start, end);
 	if (err)
 		return err;
 
@@ -440,14 +443,13 @@ static ssize_t charge_control_end_threshold_store(struct device *dev,
 {
 	int err, start, end;
 
-	err = huawei_wmi_battery_get(&start, NULL);
-	if (err)
-		return err;
-
 	if (sscanf(buf, "%d", &end) != 1)
 		return -EINVAL;
 
-	err = huawei_wmi_battery_set(start, end);
+	guard(mutex)(&huawei_wmi->battery_lock);
+	err = huawei_wmi_battery_get(&start, NULL);
+	if (!err)
+		err = huawei_wmi_battery_set(start, end);
 	if (err)
 		return err;
 
@@ -463,6 +465,7 @@ static ssize_t charge_control_thresholds_store(struct device *dev,
 	if (sscanf(buf, "%d %d", &start, &end) != 2)
 		return -EINVAL;
 
+	guard(mutex)(&huawei_wmi->battery_lock);
 	err = huawei_wmi_battery_set(start, end);
 	if (err)
 		return err;
@@ -913,6 +916,7 @@ static int huawei_wmi_probe(struct platform_device *pdev)
 
 	if (wmi_has_guid(HWMI_METHOD_GUID)) {
 		mutex_init(&huawei_wmi->wmi_lock);
+		mutex_init(&huawei_wmi->battery_lock);
 
 		huawei_wmi_leds_setup(&pdev->dev);
 		huawei_wmi_fn_lock_setup(&pdev->dev);
